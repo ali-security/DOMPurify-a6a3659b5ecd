@@ -156,6 +156,7 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
     NamedNodeMap = window.NamedNodeMap || (window as any).MozNamedAttrMap,
     HTMLFormElement,
     DOMParser,
+    MutationObserver,
     trustedTypes,
   } = window;
 
@@ -168,6 +169,23 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
   const getParentNode = lookupGetter(ElementPrototype, 'parentNode');
   const getNodeType =
     Node && Node.prototype ? lookupGetter(Node.prototype, 'nodeType') : null;
+  /* Cached Element.prototype reads for the <selectedcontent> mirror-copy
+     pass, so own-property overrides on a live node cannot steer it. */
+  const getElementAttributes = lookupGetter(ElementPrototype, 'attributes');
+  const removeElementAttribute = lookupGetter(
+    ElementPrototype,
+    'removeAttribute'
+  );
+  const querySelectorAllElements = lookupGetter(
+    ElementPrototype,
+    'querySelectorAll'
+  );
+  const matchesElement = lookupGetter(ElementPrototype, 'matches');
+  const getElementShadowRoot = lookupGetter(ElementPrototype, 'shadowRoot');
+  const querySelectorAllFragment =
+    DocumentFragment && DocumentFragment.prototype
+      ? lookupGetter(DocumentFragment.prototype, 'querySelectorAll')
+      : null;
 
   // As per issue #47, the web-components registry is inherited by a
   // new document created via createHTMLDocument. As per the spec
@@ -393,6 +411,16 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
     'noscript',
     'plaintext',
     'script',
+    // <selectedcontent> mirrors the selected <option>'s subtree, cloned by
+    // the UA (customizable <select>) — including any on* handlers — and the
+    // engine re-mirrors synchronously whenever a removal changes which
+    // option/selectedcontent is current, even inside DOMPurify's inert
+    // DOMParser document. Hoisting its children on removal re-inserts a fresh
+    // mirror target ahead of the walk, which the engine refills, looping
+    // forever (DoS) and amplifying output. Dropping its content on removal
+    // (rather than hoisting) breaks that cascade; the content is a duplicate
+    // of the option, which is sanitized on its own. See campaign-3 F1/F6.
+    'selectedcontent',
     'style',
     'svg',
     'template',
@@ -1657,6 +1685,131 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
   };
 
   /**
+   * Strips the disallowed attributes from `node` and every element below
+   * it, through the cached prototype getters. Used on <selectedcontent>
+   * mirror copies, which are in no list DOMPurify keeps.
+   *
+   * @param node a node that entered or left a watched <selectedcontent>
+   */
+  const _stripMirrorCopy = function (node: Node): void {
+    const nodeType = getNodeType ? getNodeType(node) : node.nodeType;
+    if (nodeType !== NODE_TYPE.element) {
+      return;
+    }
+
+    const elements: Element[] = [node as Element];
+    const descendants = querySelectorAllElements(node, '*');
+    if (descendants) {
+      arrayForEach(descendants, (element: Element) => {
+        arrayPush(elements, element);
+      });
+    }
+
+    arrayForEach(elements, (element: Element) => {
+      const attributes = getElementAttributes(element);
+      if (!attributes) {
+        return;
+      }
+
+      for (let i = attributes.length - 1; i >= 0; --i) {
+        const attribute = attributes[i];
+        const name = attribute && attribute.name;
+        if (
+          typeof name === 'string' &&
+          !ALLOWED_ATTR[transformCaseFunc(name)]
+        ) {
+          try {
+            removeElementAttribute(element, name);
+          } catch (_) {}
+        }
+      }
+    });
+  };
+
+  /**
+   * Watches every <selectedcontent> under the in-place root. The engine
+   * re-mirrors the selected <option> into it whenever the walk changes the
+   * selection, and drops the previous copy armed and otherwise out of reach.
+   *
+   * @param root the in-place root, before the walk
+   * @return the observer and its targets, or null if there is nothing to
+   * watch
+   */
+  const _observeMirrorTargets = function (root: Node): MirrorWatch | null {
+    if (typeof MutationObserver !== 'function') {
+      return null;
+    }
+
+    const nodeType = getNodeType ? getNodeType(root) : root.nodeType;
+    if (nodeType !== NODE_TYPE.element) {
+      return null;
+    }
+
+    const targets: Element[] = [];
+    if (matchesElement(root, 'selectedcontent')) {
+      arrayPush(targets, root);
+    }
+
+    /* The root's tree, then every attached shadow tree below it, which the
+       shadow-root pre-pass sanitizes too. */
+    const scopes: Node[] = [root];
+    while (scopes.length > 0) {
+      const scope = arrayPop(scopes);
+      const query =
+        scope === root ? querySelectorAllElements : querySelectorAllFragment;
+      const found = query ? query(scope, 'selectedcontent') : null;
+      if (found) {
+        arrayForEach(found, (target: Element) => {
+          arrayPush(targets, target);
+        });
+      }
+
+      const elements = query ? query(scope, '*') : null;
+      const hosts: Element[] = scope === root ? [root as Element] : [];
+      if (elements) {
+        arrayForEach(elements, (element: Element) => {
+          arrayPush(hosts, element);
+        });
+      }
+
+      arrayForEach(hosts, (host: Element) => {
+        const shadowRoot = getElementShadowRoot(host);
+        if (shadowRoot instanceof DocumentFragment) {
+          arrayPush(scopes, shadowRoot);
+        }
+      });
+    }
+
+    if (targets.length === 0) {
+      return null;
+    }
+
+    const observer = new MutationObserver(() => undefined);
+    for (const target of targets) {
+      observer.observe(target, { childList: true });
+    }
+
+    return { observer, targets };
+  };
+
+  /**
+   * Neutralizes every mirror copy that entered or left a watched
+   * <selectedcontent>, wherever it is now, and the copy each watched
+   * <selectedcontent> still holds (a removed one is detached with it).
+   *
+   * @param watch the observer and targets from _observeMirrorTargets
+   */
+  const _neutralizeMirrorCopies = function (watch: MirrorWatch): void {
+    const { observer, targets } = watch;
+    arrayForEach(observer.takeRecords(), (record: MutationRecord) => {
+      arrayForEach(record.addedNodes, _stripMirrorCopy);
+      arrayForEach(record.removedNodes, _stripMirrorCopy);
+    });
+    observer.disconnect();
+    arrayForEach(targets, _stripMirrorCopy);
+  };
+
+  /**
    * _sanitizeAttachedShadowRoots
    *
    * Walks `root` and feeds every attached shadow root we encounter into
@@ -1758,10 +1911,6 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
           );
         }
       }
-
-      /* Sanitize attached shadow roots before the main iterator runs.
-         The iterator does not descend into shadow trees. */
-      _sanitizeAttachedShadowRoots(dirty as Node);
     } else if (_isNode(dirty)) {
       /* If dirty is a DOM element, append to an empty document to avoid
          elements being stripped by the parser */
@@ -1812,20 +1961,38 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
       _forceRemove(body.firstChild);
     }
 
-    /* Get node iterator */
-    const nodeIterator = _createNodeIterator(IN_PLACE ? dirty : body);
+    let mirrorWatch: MirrorWatch | null = null;
 
-    /* Now start iterating over the created document */
-    while ((currentNode = nodeIterator.nextNode())) {
-      /* Sanitize tags and elements */
-      _sanitizeElements(currentNode);
+    try {
+      if (IN_PLACE) {
+        /* Watch <selectedcontent> mirror targets before anything mutates
+           the tree, so every copy the engine swaps out is reached. */
+        mirrorWatch = _observeMirrorTargets(dirty as Node);
 
-      /* Check attributes next */
-      _sanitizeAttributes(currentNode);
+        /* Sanitize attached shadow roots before the main iterator runs.
+           The iterator does not descend into shadow trees. */
+        _sanitizeAttachedShadowRoots(dirty as Node);
+      }
 
-      /* Shadow DOM detected, sanitize it */
-      if (currentNode.content instanceof DocumentFragment) {
-        _sanitizeShadowDOM(currentNode.content);
+      /* Get node iterator */
+      const nodeIterator = _createNodeIterator(IN_PLACE ? dirty : body);
+
+      /* Now start iterating over the created document */
+      while ((currentNode = nodeIterator.nextNode())) {
+        /* Sanitize tags and elements */
+        _sanitizeElements(currentNode);
+
+        /* Check attributes next */
+        _sanitizeAttributes(currentNode);
+
+        /* Shadow DOM detected, sanitize it */
+        if (currentNode.content instanceof DocumentFragment) {
+          _sanitizeShadowDOM(currentNode.content);
+        }
+      }
+    } finally {
+      if (mirrorWatch) {
+        _neutralizeMirrorCopies(mirrorWatch);
       }
     }
 
@@ -2288,6 +2455,15 @@ export interface UponSanitizeAttributeHookEvent {
 }
 
 /**
+ * The <selectedcontent> elements an in-place call watches for engine-made
+ * mirror copies, and the observer recording them.
+ */
+type MirrorWatch = {
+  observer: MutationObserver;
+  targets: Element[];
+};
+
+/**
  * A `Window`-like object containing the properties and types that DOMPurify requires.
  */
 export type WindowLike = Pick<
@@ -2302,5 +2478,6 @@ export type WindowLike = Pick<
   | 'DOMParser'
 > & {
   document?: Document;
+  MutationObserver?: typeof globalThis.MutationObserver;
   MozNamedAttrMap?: typeof window.NamedNodeMap;
 } & Pick<TrustedTypesWindow, 'trustedTypes'>;
