@@ -1186,6 +1186,361 @@
     );
 
     QUnit.test(
+      'template scrub does not leave orphaned end tags behind',
+      (assert) => {
+        // A regex over serialized markup used to cut away start tags, the
+        // orphaned end tags then vanished on reparse and {{...}} formed.
+        const clean = DOMPurify.sanitize(
+          "<b><i>}<x></x>}{</i>{constructor.constructor('alert(1)')()}</b>}",
+          { SAFE_FOR_TEMPLATES: true }
+        );
+        const div = document.createElement('div');
+        div.innerHTML = clean;
+        const hits = [];
+        const visit = (node) => {
+          if (node.nodeType === 3 && /\{\{|\}\}/.test(node.data)) {
+            hits.push(node.data);
+          }
+
+          for (const child of node.childNodes) {
+            visit(child);
+          }
+        };
+
+        visit(div);
+        assert.deepEqual(hits, []);
+      }
+    );
+
+    QUnit.test('template scrub does not cut through markup', (assert) => {
+      assert.equal(
+        DOMPurify.sanitize(
+          '<form action="https://example.com/"><input name=q>{<x></x>{</form><p>after</p>',
+          { SAFE_FOR_TEMPLATES: true }
+        ),
+        '<form action="https://example.com/"><input name="q"> </form><p>after</p>'
+      );
+      assert.equal(
+        DOMPurify.sanitize('<p>Hello <b>world</b> {single} brace</p>', {
+          SAFE_FOR_TEMPLATES: true,
+        }),
+        '<p>Hello <b>world</b> {single} brace</p>'
+      );
+    });
+
+    QUnit.test(
+      'template scrub covers markers split across a nested form',
+      (assert) => {
+        // A reparse drops the inner <form> tag and joins the text around it
+        const dirty = '<form><div>{</form><form>{x}</form>}';
+        const reparsedText = (html) => {
+          const div = document.createElement('div');
+          div.innerHTML = html;
+          return div.textContent;
+        };
+
+        const clean = DOMPurify.sanitize(dirty, { SAFE_FOR_TEMPLATES: true });
+        assert.notOk(/{{|}}/.test(reparsedText(clean)));
+
+        const dom = DOMPurify.sanitize(dirty, {
+          SAFE_FOR_TEMPLATES: true,
+          RETURN_DOM: true,
+        });
+        assert.notOk(/{{|}}/.test(reparsedText(dom.innerHTML)));
+
+        const root = document.createElement('div');
+        root.innerHTML = dirty;
+        DOMPurify.sanitize(root, { SAFE_FOR_TEMPLATES: true, IN_PLACE: true });
+        assert.notOk(/{{|}}/.test(reparsedText(root.innerHTML)));
+      }
+    );
+
+    QUnit.test(
+      'template scrub covers text a reparse moves out of a table',
+      (assert) => {
+        // Text directly inside a table is foster-parented on reparse
+        const root = document.createElement('div');
+        const table = root.appendChild(document.createElement('table'));
+        const tbody = document.createElement('tbody');
+        const row = (text) => {
+          const tr = document.createElement('tr');
+          tr.appendChild(document.createElement('td')).textContent = text;
+          return tr;
+        };
+
+        table.appendChild(document.createTextNode('{'));
+        table.appendChild(tbody);
+        tbody.appendChild(row('q'));
+        tbody.appendChild(document.createTextNode('{x}'));
+        tbody.appendChild(row('r'));
+        tbody.appendChild(document.createTextNode('}'));
+
+        const clean = DOMPurify.sanitize(root, { SAFE_FOR_TEMPLATES: true });
+        const div = document.createElement('div');
+        div.innerHTML = clean;
+        assert.notOk(/{{|}}/.test(div.textContent));
+        assert.ok(/q/.test(div.textContent) && /r/.test(div.textContent));
+      }
+    );
+
+    QUnit.test('template scrub leaves a well-formed table alone', (assert) => {
+      const dirty =
+        '<table><caption>{c}</caption><tbody><tr><td>{</td><td>{x}</td></tr></tbody></table>';
+      assert.equal(
+        DOMPurify.sanitize(dirty, { SAFE_FOR_TEMPLATES: true }),
+        '<table><caption>{c}</caption><tbody><tr><td> </td><td>{x}</td></tr></tbody></table>'
+      );
+    });
+
+    QUnit.test(
+      'template scrub covers markers split across kept elements',
+      (assert) => {
+        const config = { SAFE_FOR_TEMPLATES: true };
+        assert.equal(
+          DOMPurify.sanitize('<b>{</b><i>{x}</i><b>}</b>', config),
+          '<b> </b><i> </i><b>}</b>'
+        );
+        assert.equal(
+          DOMPurify.sanitize('<b>$</b><i>{x}</i>', config),
+          '<b> </b><i>{x}</i>'
+        );
+        assert.equal(
+          DOMPurify.sanitize('<b>&lt;</b><i>% x %</i><b>&gt;</b>', config),
+          '<b> </b><i> </i><b>&gt;</b>'
+        );
+        // No marker across the boundary, nothing changes
+        assert.equal(
+          DOMPurify.sanitize('<b>{</b> <i>{x}</i> <b>}</b>', config),
+          '<b>{</b> <i>{x}</i> <b>}</b>'
+        );
+      }
+    );
+
+    QUnit.test(
+      'SAFE_FOR_TEMPLATES: a DOM-built textarea or title cannot smuggle an entity-encoded expression',
+      (assert) => {
+        ['textarea', 'title'].forEach((name) => {
+          const root = document.createElement('div');
+          const holder = document.createElement(name);
+          const style = document.createElement('style');
+          style.appendChild(
+            document.createTextNode('&#123;&#123;1+1&#125;&#125;')
+          );
+          holder.appendChild(style);
+          root.appendChild(holder);
+
+          const clean = DOMPurify.sanitize(root, { SAFE_FOR_TEMPLATES: true });
+          const reparsed = document.createElement('div');
+          reparsed.innerHTML = clean;
+          assert.notOk(
+            /{{|}}/.test(reparsed.textContent),
+            `no expression after a reparse for <${name}> - got: ${clean}`
+          );
+        });
+      }
+    );
+
+    QUnit.test(
+      'SAFE_FOR_TEMPLATES: children of a DOM-built void element cannot hide a text boundary',
+      (assert) => {
+        const root = document.createElement('div');
+        const voidWithChild = () => {
+          const col = document.createElement('col');
+          col.appendChild(document.createTextNode('x'));
+          return col;
+        };
+
+        root.appendChild(document.createTextNode('{'));
+        root.appendChild(voidWithChild());
+        root.appendChild(document.createTextNode('{1+1}'));
+        root.appendChild(voidWithChild());
+        root.appendChild(document.createTextNode('}'));
+
+        const clean = DOMPurify.sanitize(root, { SAFE_FOR_TEMPLATES: true });
+        const reparsed = document.createElement('div');
+        reparsed.innerHTML = clean;
+        reparsed.normalize();
+        assert.notOk(
+          /{{|}}/.test(reparsed.textContent),
+          `no expression after a reparse - got: ${clean}`
+        );
+      }
+    );
+
+    QUnit.test(
+      'SAFE_FOR_TEMPLATES: NUL in DOM-built text cannot split a marker',
+      (assert) => {
+        const root = document.createElement('div');
+        root.appendChild(document.createTextNode('{\u0000{1+1}\u0000}'));
+
+        const clean = DOMPurify.sanitize(root, { SAFE_FOR_TEMPLATES: true });
+        const reparsed = document.createElement('div');
+        reparsed.innerHTML = clean;
+        assert.notOk(
+          /{{|}}/.test(reparsed.textContent),
+          `no expression after a reparse - got: ${JSON.stringify(clean)}`
+        );
+      }
+    );
+
+    QUnit.test(
+      'a DOM-built textarea or title with an element child is removed',
+      (assert) => {
+        ['textarea', 'title'].forEach((name) => {
+          const root = document.createElement('div');
+          const holder = document.createElement(name);
+          holder.appendChild(document.createElement('b'));
+          root.appendChild(holder);
+          root.appendChild(document.createElement('i'));
+
+          const clean = DOMPurify.sanitize(root);
+          assert.notOk(
+            new RegExp('<' + name, 'i').test(clean),
+            `<${name}> with an element child is gone - got: ${clean}`
+          );
+        });
+
+        assert.strictEqual(
+          DOMPurify.sanitize('<textarea>&lt;b&gt;x&lt;/b&gt;</textarea>'),
+          '<textarea>&lt;b&gt;x&lt;/b&gt;</textarea>',
+          'a parsed textarea showing markup as text is kept'
+        );
+      }
+    );
+
+    QUnit.test(
+      'malformed-element rules leave parser-built markup alone',
+      (assert) => {
+        const kept = [
+          '<p>a<br>b<img src="x" alt="y"><input type="text" value="v"></p><hr>',
+          '<table><colgroup><col><col></colgroup><tbody><tr><td>x</td></tr></tbody></table>',
+          '<textarea>&lt;b&gt;x&lt;/b&gt; {a}</textarea>',
+          '<svg><title>t</title><desc>d</desc><g></g></svg>',
+        ];
+        kept.forEach((html) => {
+          assert.strictEqual(DOMPurify.sanitize(html), html, html);
+        });
+      }
+    );
+
+    QUnit.test(
+      'malformed-element rules apply to HTML elements only',
+      (assert) => {
+        const svgNS = 'http://www.w3.org/2000/svg';
+        const root = document.createElement('div');
+        const svg = document.createElementNS(svgNS, 'svg');
+        const title = document.createElementNS(svgNS, 'title');
+        title.appendChild(document.createElement('b'));
+        svg.appendChild(title);
+        root.appendChild(svg);
+
+        assert.ok(
+          /<title>/.test(DOMPurify.sanitize(root)),
+          'an SVG title holding an element is not an HTML title'
+        );
+      }
+    );
+
+    QUnit.test(
+      'a DOM-built void element with children is removed in every mode',
+      (assert) => {
+        const build = () => {
+          const root = document.createElement('div');
+          const img = document.createElement('img');
+          img.setAttribute('src', 'x');
+          img.appendChild(document.createTextNode('hidden'));
+          root.appendChild(img);
+          root.appendChild(document.createElement('i'));
+          return root;
+        };
+
+        assert.strictEqual(
+          DOMPurify.sanitize(build()),
+          '<div><i></i></div>',
+          'string output'
+        );
+
+        const dom = DOMPurify.sanitize(build(), { RETURN_DOM: true });
+        assert.strictEqual(dom.querySelector('img'), null, 'RETURN_DOM');
+
+        const live = build();
+        DOMPurify.sanitize(live, { IN_PLACE: true });
+        assert.strictEqual(live.querySelector('img'), null, 'IN_PLACE');
+      }
+    );
+
+    QUnit.test(
+      'SAFE_FOR_XML: false switches the malformed-element rules off',
+      (assert) => {
+        const root = document.createElement('div');
+        const textarea = document.createElement('textarea');
+        textarea.appendChild(document.createElement('b'));
+        root.appendChild(textarea);
+
+        assert.ok(
+          /<textarea>/.test(DOMPurify.sanitize(root, { SAFE_FOR_XML: false })),
+          'kept, like the literal-text rule this opt-out already covers'
+        );
+      }
+    );
+
+    QUnit.test(
+      'NUL is dropped from text in SAFE_FOR_TEMPLATES mode only',
+      (assert) => {
+        const build = () => {
+          const root = document.createElement('div');
+          root.appendChild(document.createTextNode('a\u0000b'));
+          return root;
+        };
+
+        const scrubbed = DOMPurify.sanitize(build(), {
+          SAFE_FOR_TEMPLATES: true,
+          RETURN_DOM: true,
+        });
+        assert.strictEqual(scrubbed.textContent, 'ab', 'dropped');
+
+        const plain = DOMPurify.sanitize(build(), { RETURN_DOM: true });
+        assert.strictEqual(plain.textContent, 'a\u0000b', 'untouched');
+      }
+    );
+
+    QUnit.test(
+      'a DOM-built comment that would end early on a reparse is removed',
+      (assert) => {
+        const config = { ADD_TAGS: ['#comment'] };
+        ['>x', '->x', 'a-->b', 'a--!>b', 'a<!-'].forEach((data) => {
+          const root = document.createElement('div');
+          root.appendChild(document.createComment(data));
+          root.appendChild(document.createElement('b'));
+          assert.strictEqual(
+            DOMPurify.sanitize(root, config),
+            '<div><b></b></div>',
+            JSON.stringify(data)
+          );
+        });
+
+        assert.strictEqual(
+          DOMPurify.sanitize('<b></b><!-- a > b - c -- d -->', config),
+          '<b></b><!-- a > b - c -- d -->',
+          'an ordinary parsed comment is kept'
+        );
+
+        const template = document.createElement('div');
+        template.appendChild(document.createComment('>&lt;%= 1 %&gt;'));
+        const clean = DOMPurify.sanitize(template, {
+          ADD_TAGS: ['#comment'],
+          SAFE_FOR_TEMPLATES: true,
+        });
+        const reparsed = document.createElement('div');
+        reparsed.innerHTML = clean;
+        assert.notOk(
+          /<%|%>/.test(reparsed.textContent),
+          `no template marker after a reparse - got: ${clean}`
+        );
+      }
+    );
+
+    QUnit.test(
       'throws instead of returning a force-removed rawtext root (mXSS reparse)',
       (assert) => {
         // A <style> passed as the IN_PLACE root whose text content already
