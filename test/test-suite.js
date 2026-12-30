@@ -6183,5 +6183,266 @@
         );
       }
     );
+
+    QUnit.module('Regression — IN_PLACE spoofed instance nodeName');
+
+    // Namespace validation reads each node's name and namespace through the
+    // cached prototype getters. A live node can carry own-property overrides
+    // (Object.defineProperty) of tagName / namespaceURI; trusting those let a
+    // namespace-confused node pose as a plain element, or a parent pose as an
+    // integration point. Same root cause as GHSA-x4vx-rjvf-j5p4 (nodeName).
+    QUnit.test(
+      'IN_PLACE: own-property tagName / namespaceURI overrides do not steer namespace validation',
+      (assert) => {
+        const HTML_NS = 'http://www.w3.org/1999/xhtml';
+        const SVG_NS = 'http://www.w3.org/2000/svg';
+        const MATH_NS = 'http://www.w3.org/1998/Math/MathML';
+        const run = (spoof) => {
+          const root = document.createElement('div');
+          // An HTML-namespace <svg> is something no HTML parser produces.
+          const confused = document.createElementNS(HTML_NS, 'svg');
+          spoof(confused);
+          root.appendChild(confused);
+          DOMPurify.sanitize(root, { IN_PLACE: true });
+          return root.innerHTML;
+        };
+
+        assert.equal(
+          run(() => {}),
+          '',
+          'control: HTML-namespace <svg> removed'
+        );
+        assert.equal(
+          run((node) =>
+            Object.defineProperty(node, 'tagName', { value: 'DIV' })
+          ),
+          '',
+          'own tagName "DIV" does not hide it'
+        );
+        // Only meaningful where namespaceURI is a prototype getter (browsers,
+        // jsdom). A DOM that stores it as a plain instance property (e.g. the
+        // parse5-based purify-edge window) has no separate "real" namespace:
+        // overriding the property changes the namespace itself.
+        let proto = window.Element && window.Element.prototype;
+        let hasNamespaceGetter = false;
+        while (proto && !hasNamespaceGetter) {
+          const desc = Object.getOwnPropertyDescriptor(proto, 'namespaceURI');
+          hasNamespaceGetter = Boolean(desc && desc.get);
+          proto = Object.getPrototypeOf(proto);
+        }
+
+        if (hasNamespaceGetter) {
+          assert.equal(
+            run((node) =>
+              Object.defineProperty(node, 'namespaceURI', { value: SVG_NS })
+            ),
+            '',
+            'own namespaceURI (SVG) does not hide it'
+          );
+        } else {
+          assert.ok(
+            true,
+            'namespaceURI is not a prototype getter here; skipped'
+          );
+        }
+
+        // <svg> directly under MathML <mrow> is invalid; <mtext> would be a
+        // text integration point.
+        const root = document.createElement('div');
+        const math = document.createElementNS(MATH_NS, 'math');
+        const mrow = document.createElementNS(MATH_NS, 'mrow');
+        Object.defineProperty(mrow, 'tagName', { value: 'mtext' });
+        mrow.appendChild(document.createElementNS(SVG_NS, 'svg'));
+        math.appendChild(mrow);
+        root.appendChild(math);
+        DOMPurify.sanitize(root, { IN_PLACE: true });
+        assert.notOk(
+          root.querySelector('svg'),
+          'a parent posing as <mtext> does not admit an SVG child'
+        );
+      }
+    );
+
+    // The <style> mXSS guard (an HTML <style> with an element child is
+    // removed, because the HTML serializer emits its text children verbatim)
+    // reads the namespace through the cached getter too. Namespace validation
+    // above now sees the real HTML namespace of such a <style>, so an
+    // own-property namespaceURI must not switch this guard off either, or a
+    // raw `</style>` text child breaks out on the next HTML parse.
+    QUnit.test(
+      'IN_PLACE: own-property namespaceURI does not bypass the <style> mXSS guard',
+      (assert) => {
+        const SVG_NS = 'http://www.w3.org/2000/svg';
+        const run = (spoof) => {
+          const root = document.createElement('div');
+          const style = document.createElement('style');
+          style.appendChild(document.createElement('b'));
+          style.appendChild(
+            document.createTextNode('</style><img src=x onerror=alert(1)>')
+          );
+          spoof(style);
+          root.appendChild(style);
+          DOMPurify.sanitize(root, { IN_PLACE: true });
+          // Reparse in an inert document: nothing loads or runs there.
+          const reparsed = new window.DOMParser().parseFromString(
+            root.innerHTML,
+            'text/html'
+          );
+          return {
+            style: root.querySelector('style'),
+            img: reparsed.querySelector('img[onerror]'),
+          };
+        };
+
+        const control = run(() => {});
+        assert.notOk(
+          control.style,
+          'control: <style> with element child removed'
+        );
+        assert.notOk(control.img, 'control: no img[onerror] on reparse');
+
+        // Same guard as the namespace test above: only meaningful where
+        // namespaceURI is a prototype getter.
+        let proto = window.Element && window.Element.prototype;
+        let hasNamespaceGetter = false;
+        while (proto && !hasNamespaceGetter) {
+          const desc = Object.getOwnPropertyDescriptor(proto, 'namespaceURI');
+          hasNamespaceGetter = Boolean(desc && desc.get);
+          proto = Object.getPrototypeOf(proto);
+        }
+
+        if (!hasNamespaceGetter) {
+          assert.ok(
+            true,
+            'namespaceURI is not a prototype getter here; skipped'
+          );
+          return;
+        }
+
+        const unknownNs = run((node) =>
+          Object.defineProperty(node, 'namespaceURI', { value: 'x' })
+        );
+        assert.notOk(
+          unknownNs.style,
+          'own namespaceURI "x" does not keep the <style>'
+        );
+        assert.notOk(
+          unknownNs.img,
+          'own namespaceURI "x": no img[onerror] on reparse'
+        );
+
+        const svgPose = run((node) => {
+          Object.defineProperty(node, 'namespaceURI', { value: SVG_NS });
+          Object.defineProperty(node, 'tagName', { value: 'svg' });
+        });
+        assert.notOk(
+          svgPose.style,
+          'own namespaceURI (SVG) + tagName "svg" does not keep the <style>'
+        );
+        assert.notOk(
+          svgPose.img,
+          'own namespaceURI (SVG) + tagName "svg": no img[onerror] on reparse'
+        );
+      }
+    );
+
+    QUnit.test(
+      'IN_PLACE removes a <script> whose instance nodeName is spoofed as DIV',
+      (assert) => {
+        // A hostile live node can shadow the Node.prototype.nodeName getter
+        // with an own property. _sanitizeElements must classify the element
+        // through the cached prototype getter, not the instance-visible
+        // value, otherwise the real <script> is treated as an allowed <div>.
+        const host = document.createElement('div');
+        const script = document.createElement('script');
+        script.textContent = 'window.xssed = true';
+        Object.defineProperty(script, 'nodeName', {
+          value: 'DIV',
+          configurable: true,
+        });
+        host.appendChild(script);
+
+        DOMPurify.sanitize(host, { IN_PLACE: true });
+
+        assert.equal(
+          host.getElementsByTagName('script').length,
+          0,
+          'spoofed <script> must be removed in-place'
+        );
+        assert.notOk(
+          /xssed/.test(host.innerHTML),
+          'script body must not survive in-place'
+        );
+      }
+    );
+
+    QUnit.test(
+      'IN_PLACE uponSanitizeElement hook sees the real tag name of a spoofed node',
+      (assert) => {
+        const seen = [];
+        const recordTagName = (node, data) => {
+          seen.push(data.tagName);
+        };
+        DOMPurify.addHook('uponSanitizeElement', recordTagName);
+
+        const host = document.createElement('div');
+        const script = document.createElement('script');
+        Object.defineProperty(script, 'nodeName', {
+          value: 'P',
+          configurable: true,
+        });
+        host.appendChild(script);
+
+        try {
+          DOMPurify.sanitize(host, { IN_PLACE: true });
+        } finally {
+          DOMPurify.removeHook('uponSanitizeElement', recordTagName);
+        }
+
+        assert.ok(
+          seen.indexOf('script') !== -1,
+          'hook receives the real tag name'
+        );
+        assert.equal(
+          seen.indexOf('p'),
+          -1,
+          'hook does not receive the spoofed tag name'
+        );
+        assert.equal(host.getElementsByTagName('script').length, 0);
+      }
+    );
+
+    QUnit.test(
+      'IN_PLACE attribute checks use the real tag name of a spoofed node',
+      (assert) => {
+        // An allowed element spoofing a custom-element nodeName must not
+        // inherit the permissive CUSTOM_ELEMENT_HANDLING attribute policy.
+        const host = document.createElement('div');
+        const el = document.createElement('div');
+        el.setAttribute('onclick', 'window.xssed = true');
+        el.setAttribute('title', 'kept');
+        Object.defineProperty(el, 'nodeName', {
+          value: 'X-SPOOF',
+          configurable: true,
+        });
+        host.appendChild(el);
+
+        DOMPurify.sanitize(host, {
+          IN_PLACE: true,
+          CUSTOM_ELEMENT_HANDLING: {
+            tagNameCheck: /^x-/,
+            attributeNameCheck: /.+/,
+          },
+        });
+
+        const child = host.firstChild;
+        assert.ok(child, 'allowed <div> is kept');
+        assert.notOk(
+          child.hasAttribute('onclick'),
+          'event handler must be stripped from the real <div>'
+        );
+        assert.equal(child.getAttribute('title'), 'kept');
+      }
+    );
   };
 });
